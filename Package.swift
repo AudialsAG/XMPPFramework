@@ -21,7 +21,7 @@ let package = Package(
     ],
     dependencies: [
         .package(name: "CocoaLumberjack", url: "https://github.com/CocoaLumberjack/CocoaLumberjack.git", .upToNextMajor(from: "3.6.1")),
-        .package(name: "NWAsyncSocket", url: "https://github.com/dustturtle/NWAsyncSocket.git", branch: "main"),
+        .package(name: "CocoaAsyncSocket", url: "https://github.com/robbiehanson/CocoaAsyncSocket.git", .upToNextMajor(from: "7.6.4")),
         .package(name: "KissXML", url: "https://github.com/robbiehanson/KissXML.git", .upToNextMajor(from: "5.3.3")),
         .package(name: "libidn", url: "https://github.com/chrisballinger/libidn-framework.git", .upToNextMajor(from: "1.35.1"))
     ],
@@ -30,7 +30,7 @@ let package = Package(
             name: "XMPPFramework",
             dependencies: [
                 "CocoaLumberjack",
-                "NWAsyncSocket",
+                "CocoaAsyncSocket",
                 "KissXML",
                 "libidn"
             ],
