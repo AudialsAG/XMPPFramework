@@ -5,7 +5,8 @@
 
 
 @import KissXML;
-@import CocoaAsyncSocket;
+// GCDAsyncSocket built on Network.framework (Vendor/NWAsyncSocketObjC), replacing CocoaAsyncSocket.
+#import "GCDAsyncSocket.h"
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -267,7 +268,9 @@ extern const NSTimeInterval XMPPStreamTimeoutNone;
 
 /**
  * If set, the kCFStreamNetworkServiceTypeVoIP flags will be set on the underlying CFRead/Write streams.
- * 
+ *
+ * Ignored in this fork: its Network.framework socket has no CFStreams.
+ *
  * The default value is NO.
 **/
 @property (readwrite, assign) BOOL enableBackgroundingOnSocket DEPRECATED_MSG_ATTRIBUTE("Background sockets are no longer available on iOS 10. You must use PushKit and the XEP-0357 module instead.");
@@ -329,16 +332,17 @@ extern const NSTimeInterval XMPPStreamTimeoutNone;
 - (BOOL)connectWithTimeout:(NSTimeInterval)timeout error:(NSError **)errPtr;
 
 /**
- * THIS IS DEPRECATED BY THE XMPP SPECIFICATION.
- * 
- * The xmpp specification outlines the proper use of SSL/TLS by negotiating
- * the startTLS upgrade within the stream negotiation.
- * This method exists for those ancient servers that still require the connection to be secured prematurely.
+ * Connects with TLS from the start (direct TLS, XEP-0368), like connectWithTimeout:error: otherwise.
  * The timeout is optional. To not time out use XMPPStreamTimeoutNone.
  *
- * Note: Such servers generally use port 5223 for this, which you will need to set.
+ * This is the only way to get a secure connection in this fork: its Network.framework socket can't upgrade an open
+ * connection to TLS, so STARTTLS isn't supported (see secureConnection:).
+ * The server certificate must match hostName (or the domain of myJID if hostName isn't set).
+ * Set XMPPReconnect's usesOldSchoolSecureConnect so that reconnects use direct TLS too.
+ *
+ * Note: Servers generally offer direct TLS on port 5223, which you will need to set.
 **/
-- (BOOL)oldSchoolSecureConnectWithTimeout:(NSTimeInterval)timeout error:(NSError **)errPtr DEPRECATED_MSG_ATTRIBUTE("DO NOT USE. THIS IS DEPRECATED BY THE XMPP SPECIFICATION.");
+- (BOOL)oldSchoolSecureConnectWithTimeout:(NSTimeInterval)timeout error:(NSError **)errPtr;
 
 /**
  * Starts a P2P connection to the given user and given address.
@@ -416,7 +420,12 @@ extern const NSTimeInterval XMPPStreamTimeoutNone;
 
 /**
  * Attempts to secure the connection via SSL/TLS.
- * 
+ *
+ * Not supported in this fork: its Network.framework socket can't upgrade an open connection to TLS (STARTTLS).
+ * This method returns NO with an XMPPStreamUnsupportedAction error. Use oldSchoolSecureConnectWithTimeout:error:
+ * (direct TLS) instead. For the same reason, a stream that isn't already secure is closed with that error when the
+ * server requires STARTTLS or the startTLSPolicy asks for it.
+ *
  * This method is asynchronous.
  * The SSL/TLS handshake will occur in the background, and
  * the xmppStreamDidSecure: delegate method will be called after the TLS process has completed.

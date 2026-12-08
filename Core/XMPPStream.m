@@ -1062,9 +1062,26 @@ enum XMPPStreamConfig
 	NSAssert(dispatch_get_specific(xmppQueueTag), @"Invoked on incorrect queue");
 	
 	XMPPLogTrace();
-	
+
+	if ([self isSecure])
+	{
+		// Direct TLS (oldSchoolSecureConnectWithTimeout:error:). The socket completes the TLS handshake before it
+		// reports the connection, and checks the server certificate against the same name STARTTLS used to.
+		NSString *expectedCertName = hostName;
+		if (expectedCertName == nil)
+		{
+			expectedCertName = [myJID_setByClient domain];
+		}
+		asyncSocket.tlsPeerName = [expectedCertName length] > 0 ? expectedCertName : nil;
+		[asyncSocket enableTLS];
+	}
+	else
+	{
+		[asyncSocket disableTLS];
+	}
+
 	BOOL result = [asyncSocket connectToHost:host onPort:port error:errPtr];
-	
+
 	if (result && [self resetByteCountPerConnection])
 	{
 		numberOfBytesSent = 0;
@@ -1197,19 +1214,18 @@ enum XMPPStreamConfig
 	
 	dispatch_block_t block = ^{ @autoreleasepool {
 		
+		// Mark the secure flag before connecting: connectToHost:onPort:withTimeout:error: checks it to enable TLS on
+		// the socket, which must happen before the socket connects. We also check it in socket:didConnectToHost:port:.
+		BOOL wasSecure = [self isSecure];
+		[self setIsSecure:YES];
+
 		// Go through the regular connect routine
 		NSError *connectErr = nil;
 		result = [self connectWithTimeout:timeout error:&connectErr];
-		
-		if (result)
+
+		if (!result)
 		{
-			// Mark the secure flag.
-			// We will check the flag in socket:didConnectToHost:port:
-			
-			[self setIsSecure:YES];
-		}
-		else
-		{
+			[self setIsSecure:wasSecure];
 			err = connectErr;
 		}
 	}};
@@ -1626,32 +1642,27 @@ enum XMPPStreamConfig
 			NSDictionary *info = @{NSLocalizedDescriptionKey : errMsg};
 			
 			err = [NSError errorWithDomain:XMPPStreamErrorDomain code:XMPPStreamInvalidState userInfo:info];
-			
+
 			result = NO;
 			return_from_block;
 		}
-		
+
 		if (![self supportsStartTLS])
 		{
 			NSString *errMsg = @"The server does not support startTLS.";
 			NSDictionary *info = @{NSLocalizedDescriptionKey : errMsg};
-			
+
 			err = [NSError errorWithDomain:XMPPStreamErrorDomain code:XMPPStreamUnsupportedAction userInfo:info];
-			
+
 			result = NO;
 			return_from_block;
 		}
-		
-		// Update state
-		self->state = STATE_XMPP_STARTTLS_1;
-		
-		// Send the startTLS XML request
-		[self sendStartTLSRequest];
-		
-		// We do not mark the stream as secure yet.
-		// We're waiting to receive the <proceed/> response from the
-		// server before we actually start the TLS handshake.
-		
+
+		// Upstream sends the STARTTLS request here. The Network.framework socket can't upgrade an open connection to
+		// TLS, so there's no point asking the server.
+		err = [self startTLSUnsupportedError];
+		result = NO;
+
 	}};
 	
 	if (dispatch_get_specific(xmppQueueTag))
@@ -3385,6 +3396,18 @@ enum XMPPStreamConfig
 }
 
 /**
+ * The error for STARTTLS (upgrading an open connection to TLS), which the Network.framework socket can't do.
+**/
+- (NSError *)startTLSUnsupportedError
+{
+	NSString *errMsg = @"STARTTLS is not supported: the Network.framework socket can't upgrade an open connection to TLS."
+	                   @" Connect with direct TLS instead (oldSchoolSecureConnectWithTimeout:error:).";
+	NSDictionary *info = @{NSLocalizedDescriptionKey : errMsg};
+
+	return [NSError errorWithDomain:XMPPStreamErrorDomain code:XMPPStreamUnsupportedAction userInfo:info];
+}
+
+/**
  * This method handles starting TLS negotiation on the socket, using the proper settings.
 **/
 - (void)startTLS
@@ -3450,43 +3473,14 @@ enum XMPPStreamConfig
 	
 	if (state == STATE_XMPP_STARTTLS_2)
 	{
-		// If the delegates didn't respond
-		if ([settings count] == 0)
-		{
-			// Use the default settings, and set the peer name
-			
-			NSString *expectedCertName = hostName;
-			if (expectedCertName == nil)
-			{
-				expectedCertName = [myJID_setByClient domain];
-			}
-			
-			if ([expectedCertName length] > 0)
-			{
-				settings[(NSString *) kCFStreamSSLPeerName] = expectedCertName;
-			}
-		}
-		
-		[asyncSocket startTLS:settings];
-		[self setIsSecure:YES];
-		
-		// Note: We don't need to wait for asyncSocket to complete TLS negotiation.
-		// We can just continue reading/writing to the socket, and it will handle queueing everything for us!
-		
-		if ([self didStartNegotiation])
-		{
-			// Now we start our negotiation over again...
-			[self sendOpeningNegotiation];
-			
-			// We paused reading from the socket.
-			// We're ready to continue now.
-			[asyncSocket readDataWithTimeout:TIMEOUT_XMPP_READ_STREAM tag:TAG_XMPP_READ_STREAM];
-		}
-		else
-		{
-			// First time starting negotiation
-			[self startNegotiation];
-		}
+		// Upstream upgrades the socket to TLS here (STARTTLS). The Network.framework socket can't, and nothing sends
+		// the STARTTLS request any more (see handleStreamFeatures and secureConnection:), so this isn't reached.
+		// Close the connection if it ever is.
+		otherError = [self startTLSUnsupportedError];
+
+		[self disconnect];
+
+		// The socketDidDisconnect:withError: method will handle everything else
 	}
 }
 
@@ -3507,23 +3501,21 @@ enum XMPPStreamConfig
 	// Don't forget about that NSXMLElement bug you reported to apple (xmlns is required or element won't be found)
 	NSXMLElement *f_starttls = [features elementForName:@"starttls" xmlns:@"urn:ietf:params:xml:ns:xmpp-tls"];
 	
-	if (f_starttls)
+	// A stream that is already secure (direct TLS) ignores the offer: there is nothing to upgrade.
+	if (f_starttls && ![self isSecure])
 	{
 		if ([f_starttls elementForName:@"required"] || [self startTLSPolicy] >= XMPPStreamStartTLSPolicyPreferred)
 		{
-			// TLS is required for this connection
-			
-			// Update state
-			state = STATE_XMPP_STARTTLS_1;
-			
-			// Send the startTLS XML request
-			[self sendStartTLSRequest];
-			
-			// We do not mark the stream as secure yet.
-			// We're waiting to receive the <proceed/> response from the
-			// server before we actually start the TLS handshake.
-			
-			// We're already listening for the response...
+			// TLS is required for this connection.
+			// Upstream upgrades the connection to TLS here (STARTTLS). The Network.framework socket can't, so the
+			// connection has to be secure from the start (oldSchoolSecureConnectWithTimeout:error:).
+
+			otherError = [self startTLSUnsupportedError];
+
+			// Close the TCP connection.
+			[self disconnect];
+
+			// The socketDidDisconnect:withError: method will handle everything else
 			return;
 		}
 	}
@@ -4218,43 +4210,24 @@ enum XMPPStreamConfig
 	XMPPLogTrace();
     
     [self endConnectTimeout];
-	
-	#if TARGET_OS_IPHONE
-	{
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-        if (self.enableBackgroundingOnSocket)
-#pragma clang diagnostic pop
-		{
-			__block BOOL result;
-			
-			[asyncSocket performBlock:^{
-				result = [self->asyncSocket enableBackgroundingOnSocket];
-			}];
-			
-			if (result)
-				XMPPLogVerbose(@"%@: Enabled backgrounding on socket", THIS_FILE);
-			else
-				XMPPLogError(@"%@: Error enabling backgrounding on socket!", THIS_FILE);
-		}
-	}
-	#endif
-	
+
+	// enableBackgroundingOnSocket is ignored: it set the VoIP flag on CocoaAsyncSocket's CFStreams, and the
+	// Network.framework socket has none.
+
 	[multicastDelegate xmppStream:self socketDidConnect:sock];
-	
+
 	srvResolver = nil;
 	srvResults = nil;
-	
+
 	// Are we using old-style SSL? (Not the upgrade to TLS technique specified in the XMPP RFC)
 	if ([self isSecure])
 	{
-		// The connection must be secured immediately (just like with HTTPS)
-		[self startTLS];
+		// Direct TLS: the socket finished the TLS handshake before it reported the connection.
+		// (Upstream starts the handshake here, and reports xmppStreamDidSecure: from socketDidSecure:.)
+		[multicastDelegate xmppStreamDidSecure:self];
 	}
-	else
-	{
-		[self startNegotiation];
-	}
+
+	[self startNegotiation];
 }
 
 - (void)socket:(GCDAsyncSocket *)sock didReceiveTrust:(SecTrustRef)trust
